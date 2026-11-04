@@ -623,7 +623,8 @@ fn apply_state(w: &Rc<Win>, state: u32) {
     unsafe {
         let _ = ShowWindow(w.hwnd.get(), cmd);
     }
-    if w.no_focus && !w.popup() && !matches!(state, window_state::MINIMIZE | window_state::HIDE) {
+    // Only a show goes behind: a window the user maximises or restores stays where that puts it.
+    if w.no_focus && !w.popup() && state == window_state::SHOW {
         to_back(w);
     }
     publish_geom(w);
