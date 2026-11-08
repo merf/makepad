@@ -453,6 +453,9 @@ impl D3d11 {
         if self.dev.check_lost() {
             return None;
         }
+        self.poll_gpu_capture();
+        // tools listening (PIX, RenderDoc, Nsight) see each pass as an event named after it
+        let annotating = self.dev.annotating();
         let Some(packet) = view.frames.get(packet as usize) else { s.bad(); return None };
         let Some(stream) = exec::packet_uniforms(view, packet) else { s.bad(); return None };
         let (Some(pr), Some(dr)) = (slice(packet.passes, view.passes.len()), slice(packet.draws, view.draws.len())) else { s.bad(); return None };
@@ -560,6 +563,10 @@ impl D3d11 {
             if let (Some(q), Some(t)) = (stamps, &timer) {
                 unsafe { self.dev.ctx.End(t.stamp(q).as_ID3D11Asynchronous()) };
             }
+            let event = annotating && !pick && s.string(pass.name).is_some_and(|name| !name.is_empty());
+            if event {
+                self.dev.begin_event(s.string(pass.name).unwrap_or(""));
+            }
             let encoded = if pass.kind == crate::types::pass_kind::COMPUTE {
                 self.encode_compute(s, pass, view, timer.as_mut()).map(|_| None)
             } else if split_pass == Some(pass_index) {
@@ -567,6 +574,9 @@ impl D3d11 {
             } else {
                 self.encode_pass(s, target, is_window, pick, pass, draws, view, stream, now, &mut deps)
             };
+            if event {
+                self.dev.end_event();
+            }
             if let (Some(q), Some(t)) = (stamps, &timer) {
                 unsafe { self.dev.ctx.End(t.stamp(q + 1).as_ID3D11Asynchronous()) };
             }
@@ -862,14 +872,20 @@ impl D3d11 {
         let mut vp_overridden = false;
         let stream_cb = Some(self.cb_arena.buf.clone());
         let tail_cb = Some(self.tail_cb.buf.clone());
+        // with draw labels on, each draw is an event named after its shader
+        let draw_events = !pick && crate::gpu_debug::draw_labels() && self.dev.annotating();
         for p in &sc.prepared {
+            if draw_events {
+                self.dev.begin_event(&crate::gpu_debug::shader_label(s.string(p.program.desc.name).unwrap_or(""), s.string(p.program.desc.source).unwrap_or("")));
+            }
             unsafe {
                 if shaders_bound != Some(Arc::as_ptr(&p.program)) {
                     shaders_bound = Some(Arc::as_ptr(&p.program));
                     let next = p.program.instance_slot();
                     if let Some(old) = instance_slot.filter(|slot| Some(*slot) != next) {
                         ctx.VSSetShaderResources(old, Some(&[NO_SRV]));
-                        s.stats.binds += 1;
+                        ctx.PSSetShaderResources(old, Some(&[NO_SRV]));
+                        s.stats.binds += 2;
                     }
                     instance_slot = next;
                     ctx.VSSetShader(Some(&p.program.vs), None);
@@ -939,8 +955,11 @@ impl D3d11 {
                     s.stats.binds += 2;
                 }
                 if let Some(slot) = instance_slot {
+                    // the pixel stage reads instance values from it too, by the record index
+                    // (D3D11's 32 varyings run out otherwise; shader_ir_draw's HLSL entries)
                     ctx.VSSetShaderResources(slot, Some(std::slice::from_ref(&p.inst_words)));
-                    s.stats.binds += 1;
+                    ctx.PSSetShaderResources(slot, Some(std::slice::from_ref(&p.inst_words)));
+                    s.stats.binds += 2;
                 }
                 for (slot, srv) in &p.storage {
                     ctx.VSSetShaderResources(*slot, Some(std::slice::from_ref(srv)));
@@ -987,6 +1006,9 @@ impl D3d11 {
                         }
                     }
                 }
+            }
+            if draw_events {
+                self.dev.end_event();
             }
         }
         unsafe {
