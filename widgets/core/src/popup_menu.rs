@@ -851,7 +851,8 @@ impl PopupMenu {
 
     /// Seed a Fit menu's content width before its Fill rows are drawn, so
     /// every row has the width of the widest label, padding and icon included.
-    /// Fixed-width menus keep their declared size.
+    /// Fixed-width menus keep their declared size. A Fit menu is at least as
+    /// wide as the control it opened from.
     pub fn fit_width_to_items<'a>(
         &mut self,
         cx: &mut Cx2d,
@@ -880,6 +881,9 @@ impl PopupMenu {
             }
             widest = widest.max(width.ceil() + item.layout.padding.width() + item.walk.margin.width());
         }
+        // Never narrower than the control it opened from: a menu under a
+        // wide field reads as that field's, and short labels get its width.
+        let widest = widest.max(self.trigger.size.x - self.layout.padding.width());
         // The rows stand in the scroll area, whose used width counts from
         // its own (unpadded) left edge.
         let height = cx.turtle().used_height();
