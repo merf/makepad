@@ -244,8 +244,29 @@ impl ContentBackend for FluxBackend {
         let ready = self.ready.as_ref().ok_or_else(|| {
             AssetAiError::Backend("flux backend used before ensure_loaded".to_string())
         })?;
-        let width = params.width.unwrap_or(512);
-        let height = params.height.unwrap_or(512);
+        // Image-to-image when the request carries an image: decoded here,
+        // sized to the canvas, encoded by the VAE on the worker.
+        let source = if params.input_bytes.is_empty() {
+            None
+        } else {
+            Some(decode_init_image(&params.input_bytes)?)
+        };
+        // The canvas: the request's size, else (for an image) the image's
+        // aspect within the 512 default, else 512 square; FLUX wants
+        // multiples of 16.
+        let (default_width, default_height) = match &source {
+            Some(source) => fit_within(source.width, source.height, 512),
+            None => (512, 512),
+        };
+        let width = params.width.unwrap_or(default_width);
+        let height = params.height.unwrap_or(default_height);
+        let init = match source {
+            None => None,
+            Some(source) => Some(flux_worker::InitImage {
+                pixels_chw: source.to_chw_neg1_1(width, height)?,
+                strength: params.strength.unwrap_or(DEFAULT_IMG2IMG_STRENGTH),
+            }),
+        };
         // Model-aware step default: schnell is 4-step distilled; dev-class
         // models want ~20 (a 4-step dev render is mush).
         let default_steps = if self.model_id.contains("schnell") { 4 } else { 20 };
@@ -310,6 +331,7 @@ impl ContentBackend for FluxBackend {
             seed: params.seed,
             steps: steps as usize,
             guidance: params.guidance.unwrap_or(3.5),
+            init,
         };
         let (generation, worker) = self.worker.as_ref().expect("flux worker just acquired");
         let run = match worker.generate(job, cancel.clone(), progress) {
@@ -340,6 +362,52 @@ impl ContentBackend for FluxBackend {
     }
 }
 
+/// How far image-to-image may move from the image when the request does not
+/// say: most of the way, so a style prompt shows, while the shapes hold.
+const DEFAULT_IMG2IMG_STRENGTH: f32 = 0.75;
+
+/// An image-to-image source: interleaved RGB in [0,1], transparency already
+/// laid over white (line art usually comes on a transparent background).
+struct InitSource {
+    rgb01: Vec<f32>,
+    width: u32,
+    height: u32,
+}
+
+impl InitSource {
+    /// Resized to the canvas, scaled to [-1,1], channel-planar: what the
+    /// VAE encoder takes.
+    fn to_chw_neg1_1(&self, width: u32, height: u32) -> Result<Vec<f32>, AssetAiError> {
+        let resized = if (width, height) == (self.width, self.height) {
+            self.rgb01.clone()
+        } else {
+            crate::control_image::resize_hwc_bilinear(&self.rgb01, self.width, self.height, width, height, 3)?
+        };
+        let neg1_1: Vec<f32> = resized.iter().map(|value| value * 2.0 - 1.0).collect();
+        Ok(crate::control_image::hwc01_to_chw01(&neg1_1, width, height, 3))
+    }
+}
+
+fn decode_init_image(bytes: &[u8]) -> Result<InitSource, AssetAiError> {
+    let (rgba, width, height) = crate::trellis_backend::decode_png_rgba8(bytes)?;
+    let mut rgb01 = Vec::with_capacity(width * height * 3);
+    for pixel in rgba.chunks_exact(4) {
+        let alpha = pixel[3] as f32 / 255.0;
+        for channel in &pixel[..3] {
+            rgb01.push(*channel as f32 / 255.0 * alpha + (1.0 - alpha));
+        }
+    }
+    Ok(InitSource { rgb01, width: width as u32, height: height as u32 })
+}
+
+/// `width` x `height` scaled to fit within `limit` on its longer side, each
+/// rounded to a multiple of 16 (at least 16).
+fn fit_within(width: u32, height: u32, limit: u32) -> (u32, u32) {
+    let scale = (limit as f32 / width.max(height).max(1) as f32).min(1.0);
+    let round = |value: u32| ((((value as f32 * scale) / 16.0).round() as u32) * 16).max(16);
+    (round(width), round(height))
+}
+
 // ---------------------------------------------------------------------------
 // FluxWorker: the resident pipeline on a keep-alive worker thread
 // ---------------------------------------------------------------------------
@@ -349,7 +417,7 @@ mod flux_worker {
     use crate::error::AssetAiError;
     use makepad_ai_flux::flux::FluxPromptToImagePlan;
     use makepad_ai_flux::flux_pipeline::{
-        FluxPipeline, FluxPipelineGenerateRun, FluxRunHooks,
+        FluxInitImage, FluxPipeline, FluxPipelineGenerateRun, FluxRunHooks,
     };
     use makepad_ai_common::DiffusionError;
     use std::sync::mpsc;
@@ -364,6 +432,15 @@ mod flux_worker {
         pub seed: u64,
         pub steps: usize,
         pub guidance: f32,
+        /// Image-to-image: the image to start from, if any.
+        pub init: Option<InitImage>,
+    }
+
+    /// An image-to-image start: RGB in [-1,1], channel-planar, already at
+    /// the job's width and height, and how far the result may move from it.
+    pub struct InitImage {
+        pub pixels_chw: Vec<f32>,
+        pub strength: f32,
     }
 
     /// Worker-side result errors, pre-mapped to a Send-safe shape (the
@@ -634,7 +711,20 @@ mod flux_worker {
                 progress: &mut gen_progress,
                 cancel: &is_cancelled,
             };
-            pipeline.generate_with_hooks(job.seed, job.steps, job.guidance, Some(&mut hooks))
+            match &job.init {
+                None => pipeline.generate_with_hooks(job.seed, job.steps, job.guidance, Some(&mut hooks)),
+                Some(init) => pipeline
+                    .encode_control_image_with_hooks(&init.pixels_chw, Some(&mut hooks))
+                    .and_then(|packed| {
+                        pipeline.generate_from_with_hooks(
+                            Some(FluxInitImage { packed: &packed, strength: init.strength }),
+                            job.seed,
+                            job.steps,
+                            job.guidance,
+                            Some(&mut hooks),
+                        )
+                    }),
+            }
         };
         crate::warm_slot::finish(warm, run, |err| matches!(err, DiffusionError::Cancelled))
             .map_err(worker_err)
@@ -644,6 +734,31 @@ mod flux_worker {
 #[cfg(test)]
 mod tests {
     use super::flux_worker::{FluxWorker, FluxWorkerError};
+
+    /// An image-to-image canvas keeps the image's aspect within the limit,
+    /// in multiples of 16, and never enlarges a small image.
+    #[test]
+    fn init_image_canvas_fits_within_the_limit() {
+        assert_eq!(super::fit_within(691, 1024, 512), (352, 512));
+        assert_eq!(super::fit_within(1024, 1024, 512), (512, 512));
+        assert_eq!(super::fit_within(200, 100, 512), (208, 96));
+        assert_eq!(super::fit_within(4, 4, 512), (16, 16));
+    }
+
+    /// Transparent pixels are laid over white before encoding.
+    #[test]
+    fn init_image_transparency_is_white() {
+        use makepad_zune_core::bit_depth::BitDepth;
+        use makepad_zune_core::colorspace::ColorSpace;
+        use makepad_zune_core::options::EncoderOptions;
+        // One transparent pixel, then one opaque black one.
+        let pixels = [0u8, 0, 0, 0, 0, 0, 0, 255];
+        let options = EncoderOptions::new(2, 1, ColorSpace::RGBA, BitDepth::Eight);
+        let mut png = Vec::new();
+        makepad_zune_png::PngEncoder::new(&pixels, options).encode(&mut png).unwrap();
+        let source = super::decode_init_image(&png).unwrap();
+        assert_eq!(source.rgb01, vec![1.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+    }
 
     /// The retire path's contract, and the whole bug in one assertion:
     /// `release()` runs ON the pipeline thread and BLOCKS for its
