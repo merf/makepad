@@ -144,6 +144,15 @@ pub struct FluxWeightOwners {
     pub(crate) vae: Option<std::sync::Arc<crate::backend::WeightOwner>>,
 }
 
+/// The image an image-to-image generation starts from: its packed latents
+/// (as [`FluxPipeline::encode_control_image_with_hooks`] returns them) and
+/// how far from it the generation may go, 0..=1.
+#[derive(Clone, Copy)]
+pub struct FluxInitImage<'a> {
+    pub packed: &'a [f32],
+    pub strength: f32,
+}
+
 pub struct FluxPipeline {
     plan: FluxPromptToImagePlan,
     latent_shape: FluxLatentShape,
@@ -524,6 +533,24 @@ impl FluxPipeline {
         seed: u64,
         steps: usize,
         guidance: f32,
+        hooks: Option<&mut FluxRunHooks>,
+    ) -> Result<FluxPipelineGenerateRun> {
+        self.generate_from_with_hooks(None, seed, steps, guidance, hooks)
+    }
+
+    /// [`Self::generate_with_hooks`], optionally starting from an image
+    /// rather than pure noise (image-to-image). `init` holds the image's
+    /// packed latents, from [`Self::encode_control_image_with_hooks`], and a
+    /// strength in 0..=1: the image is noised to the schedule's sigma at
+    /// step `steps - round(steps * strength)` and only the steps from there
+    /// run (at least one), as diffusers' `FluxImg2ImgPipeline` does. Strength
+    /// 1 is plain text-to-image; lower keeps more of the image.
+    pub fn generate_from_with_hooks(
+        &self,
+        init: Option<FluxInitImage<'_>>,
+        seed: u64,
+        steps: usize,
+        guidance: f32,
         mut hooks: Option<&mut FluxRunHooks>,
     ) -> Result<FluxPipelineGenerateRun> {
         let total_start = Instant::now();
@@ -547,14 +574,36 @@ impl FluxPipeline {
         )?;
         let pack_ms = elapsed_ms(pack_start);
 
+        let first_step = match init {
+            None => 0,
+            Some(init) => {
+                if init.packed.len() != packed.len() {
+                    return Err(DiffusionError::workflow(format!(
+                        "flux image-to-image expected {} packed latent values, got {}",
+                        packed.len(),
+                        init.packed.len()
+                    )));
+                }
+                let strength = init.strength.clamp(0.0, 1.0);
+                let run_steps = ((steps as f32 * strength).round() as usize).clamp(1, steps);
+                let first_step = steps - run_steps;
+                // Rectified flow: x_sigma = sigma * noise + (1 - sigma) * x0.
+                let sigma = schedule.sigmas[first_step];
+                for (noise, image) in packed.iter_mut().zip(init.packed) {
+                    *noise = sigma * *noise + (1.0 - sigma) * image;
+                }
+                first_step
+            }
+        };
+
         let denoise_start = Instant::now();
-        for step_index in 0..steps {
+        for step_index in first_step..steps {
             hook_check(&hooks)?;
             // Step 1 also streams any not-yet-resident unet weights into the
             // device cache on CUDA — label it so the cold-start hang reads
             // as work, not a stall.
-            let label = if step_index == 0 {
-                format!("denoise 1/{steps} (streaming weights)")
+            let label = if step_index == first_step {
+                format!("denoise {}/{steps} (streaming weights)", step_index + 1)
             } else {
                 format!("denoise {}/{}", step_index + 1, steps)
             };
